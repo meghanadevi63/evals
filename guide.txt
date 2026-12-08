@@ -1,0 +1,85 @@
+mkdir -p backend/app/{api/v1,schemas,services,repositories,models,evaluation/{frameworks,metrics},llm,parsers,utils,database/migrations/versions}
+mkdir -p backend/tests/{unit,integration,e2e}
+
+cd backend
+python3.11 -m venv venv
+source venv/bin/activate
+
+# Create empty __init__.py files across all packages
+find app tests -type d -exec touch {}/__init__.py \;
+
+alembic init app/database/migrations
+
+# 1. Confirm you're using the venv's python and pip
+which python pip
+python -m pip install --upgrade pip
+
+# 2. Install backend dependencies (including alembic) into venv
+pip install -r requirements.txt
+
+# 3. Verify alembic is now inside venv/bin
+which alembic
+alembic --version
+
+# 4. If app/database/migrations already exists and isn't empty, remove/move it before init
+rm -rf app/database/migrations
+alembic init app/database/migrations
+
+sed -i 's/^httpx==0\.28\.1$/httpx>=0.23.0,<0.28.0/' requirements.txt
+pip install -r requirements.txt
+
+which alembic
+alembic --version
+
+rm -rf app/database/migrations
+alembic init app/database/migrations
+
+sqlalchemy.url = postgresql+asyncpg://meghana:techv1%403@localhost:5432/rag_evaluation_dev
+
+alembic revision --autogenerate -m "initial_schema"
+alembic upgrade head
+
+---
+
+pwd  # should be /home/meghana.chandu/Documents/evals/backend
+ls -la .env
+
+# Generate a Fernet key and create .env
+FERNET_KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+
+cat <<EOF > .env
+DATABASE_URL=postgresql+asyncpg://meghana:techv1%403@localhost:5432/rag_evaluation_dev
+ENCRYPTION_KEY=${FERNET_KEY}
+SECRET_KEY=dev-secret-key-change-in-prod
+FRONTEND_URL=http://localhost:3000
+MAX_UPLOAD_SIZE=52428800
+UPLOAD_DIR=uploads
+EOF
+
+
+
+main.py
+```[cite: 1, 2]
+
+Verify the backend from `/home/meghana.chandu/Documents/evals/backend` (with `venv` active):
+
+```bash
+uvicorn app.main:app --reload --port 8000
+# Then check http://localhost:8000/health and http://localhost:8000/docs
+
+----
+
+frontend
+
+rm -rf frontend
+npm create vite@latest frontend -- --template react
+cd frontend
+npm install react-router-dom axios recharts @headlessui/react
+npm install -D tailwindcss postcss autoprefixer
+npx tailwindcss init -p
+
+mkdir -p src/{pages,components/{common,dataset,metrics,results,evaluation},services,hooks,utils,context}
+
+
+cd /home/meghana.chandu/Documents/evals/frontend
+npm install tailwindcss @tailwindcss/vite
