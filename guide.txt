@@ -83,3 +83,8 @@ mkdir -p src/{pages,components/{common,dataset,metrics,results,evaluation},servi
 
 cd /home/meghana.chandu/Documents/evals/frontend
 npm install tailwindcss @tailwindcss/vite
+
+
+git add .
+git commit -m "Your commit message"
+git push
