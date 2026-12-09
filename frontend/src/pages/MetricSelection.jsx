@@ -5,7 +5,7 @@ import { useApp } from "../context/AppContext";
 
 const MetricSelection = () => {
   const navigate = useNavigate();
-  const { currentDataset, llmConfig, setActiveEvaluation } = useApp();
+  const { currentDataset, setCurrentDataset, llmConfig, setActiveEvaluation } = useApp();
 
   const [datasets, setDatasets] = useState([]);
   const [selectedDatasetId, setSelectedDatasetId] = useState(currentDataset?.id || "");
@@ -78,8 +78,31 @@ const MetricSelection = () => {
     };
   }, [selectedDatasetId]);
 
-  const hasContexts = Boolean(datasetDetail?.mapping?.contexts_field);
-  const hasGroundTruth = Boolean(datasetDetail?.mapping?.ground_truth_field);
+  const activeMapping =
+    datasetDetail?.mapping ||
+    datasetDetail?.field_mapping ||
+    datasetDetail?.column_mappings ||
+    null;
+
+  const suggestedMapping = datasetDetail?.suggested_mapping || {};
+
+  const queryField =
+    activeMapping?.query_field || activeMapping?.query || suggestedMapping?.query || "";
+  const responseField =
+    activeMapping?.response_field ||
+    activeMapping?.response ||
+    suggestedMapping?.response ||
+    "";
+  const hasContexts = Boolean(
+    activeMapping?.contexts_field ||
+      activeMapping?.contexts ||
+      suggestedMapping?.contexts
+  );
+  const hasGroundTruth = Boolean(
+    activeMapping?.ground_truth_field ||
+      activeMapping?.ground_truth ||
+      suggestedMapping?.ground_truth
+  );
 
   const isMetricDisabled = (metric) => {
     if (metric.requires_contexts && !hasContexts) return true;
@@ -93,6 +116,14 @@ const MetricSelection = () => {
     );
   };
 
+  const handleDatasetChange = (nextId) => {
+    setSelectedDatasetId(nextId);
+    const matched = datasets.find((ds) => ds.id === nextId);
+    if (matched && setCurrentDataset) {
+      setCurrentDataset(matched);
+    }
+  };
+
   const handleStartEvaluation = async (e) => {
     e.preventDefault();
     setError(null);
@@ -101,7 +132,7 @@ const MetricSelection = () => {
       setError("Please select a dataset.");
       return;
     }
-    if (!datasetDetail?.mapping) {
+    if (!activeMapping) {
       setError("Selected dataset has no saved field mapping. Configure mapping first.");
       return;
     }
@@ -161,7 +192,7 @@ const MetricSelection = () => {
             </label>
             <select
               value={selectedDatasetId}
-              onChange={(e) => setSelectedDatasetId(e.target.value)}
+              onChange={(e) => handleDatasetChange(e.target.value)}
               className="w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900"
             >
               <option value="">-- Select dataset --</option>
@@ -174,8 +205,8 @@ const MetricSelection = () => {
             {datasetDetail && (
               <p className="mt-1 text-xs text-gray-500">
                 Mapping:{" "}
-                {datasetDetail.mapping
-                  ? `query=${datasetDetail.mapping.query_field}, response=${datasetDetail.mapping.response_field}`
+                {activeMapping
+                  ? `query=${queryField || "none"}, response=${responseField || "none"}`
                   : "Not mapped yet"}
               </p>
             )}

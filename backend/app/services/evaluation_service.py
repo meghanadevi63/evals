@@ -2,12 +2,10 @@ import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
-import os
-import re
+import traceback
 from typing import Any
 import uuid
 
-import litellm
 from sqlalchemy import func, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +22,12 @@ from app.schemas.evaluation import (
     METRIC_MAP,
     EvaluationCreateRequest,
 )
+from app.services.evaluators import (
+    DeepEvalMetricAdapter,
+    EvaluationInput,
+    LiteLLMJudgeAdapter,
+    RagasMetricAdapter,
+)
 from app.services.llm_service import LLMService
 from app.utils.exceptions import InvalidFileFormatError, ResourceNotFoundError
 from app.utils.logger import logger
@@ -32,7 +36,6 @@ RUN_NAME_CANDIDATES = ("name", "run_name", "title", "label", "description")
 EVAL_RESULT_FK_CANDIDATES = ("evaluation_run_id", "evaluation_id", "run_id")
 EVAL_RESULT_RECORD_FK_CANDIDATES = ("dataset_record_id", "record_id")
 RUN_METRIC_FK_CANDIDATES = ("evaluation_run_id", "run_id", "evaluation_id")
-API_KEY_ATTR_CANDIDATES = ("encrypted_api_key", "api_key", "api_key_encrypted")
 
 
 class EvaluationService:
@@ -227,23 +230,6 @@ class EvaluationService:
     @staticmethod
     def _resolve_litellm_model(provider: str, model_name: str, base_url: str | None = None) -> str:
         return LLMService._resolve_litellm_model(provider, model_name, base_url=base_url)
-
-    @staticmethod
-    def _resolve_api_key(llm_cfg: LLMConfig, base_url: str | None) -> str | None:
-        for attr in API_KEY_ATTR_CANDIDATES:
-            val = getattr(llm_cfg, attr, None)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-
-        if base_url and "groq.com" in base_url:
-            return (
-                (os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
-                or None
-            )
-        return (
-            (os.getenv("OPENAI_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
-            or None
-        )
 
     async def create_evaluation(self, payload: EvaluationCreateRequest) -> dict[str, Any]:
         ds_res = await self.db.execute(select(Dataset).where(Dataset.id == payload.dataset_id))
@@ -552,80 +538,37 @@ class EvaluationService:
         contexts: list[str],
         ground_truth: str | None,
     ) -> tuple[float, str]:
-        """Score a single record for a metric using LiteLLM judge prompt."""
-        context_block = "\n---\n".join(contexts) if contexts else "(none provided)"
-        gt_block = ground_truth if ground_truth else "(none provided)"
-
-        system_prompt = (
-            "You are an objective RAG evaluation judge. "
-            "Score the given metric on a float scale from 0.0 to 1.0. "
-            "Respond strictly as JSON with keys 'score' (float between 0.0 and 1.0) "
-            "and 'reason' (concise 1-2 sentence explanation)."
-        )
-        user_prompt = (
-            f"Metric: {metric_name} ({metric_key})\n"
-            f"Query: {query}\n"
-            f"Response: {response}\n"
-            f"Retrieved Contexts:\n{context_block}\n"
-            f"Ground Truth:\n{gt_block}\n"
+        """Score a metric via RAGAS/DeepEval adapter backed by LiteLLM, with judge fallback."""
+        eval_input = EvaluationInput(
+            metric_key=metric_key,
+            metric_name=metric_name,
+            query=query,
+            response=response,
+            contexts=contexts,
+            ground_truth=ground_truth,
         )
 
-        provider = getattr(llm_cfg, "provider", None) or ""
-        model_name = (
-            getattr(llm_cfg, "model_name", None)
-            or getattr(llm_cfg, "model", None)
-            or ""
-        )
-        base_url = (
-            getattr(llm_cfg, "base_url", None)
-            or getattr(llm_cfg, "api_base", None)
-        )
-        api_key = cls._resolve_api_key(llm_cfg, base_url)
-        temperature = (
-            float(getattr(llm_cfg, "temperature"))
-            if getattr(llm_cfg, "temperature", None) is not None
-            else 0.0
-        )
-        extra_params = getattr(llm_cfg, "additional_params", None) or getattr(
-            llm_cfg, "extra_params", None
-        ) or {}
-        max_tokens = (
-            int(getattr(llm_cfg, "max_tokens"))
-            if getattr(llm_cfg, "max_tokens", None) is not None
-            else int(extra_params.get("max_tokens", 512))
-        )
+        judge_fallback = LiteLLMJudgeAdapter(llm_cfg)
+        adapters = [
+            RagasMetricAdapter(llm_cfg),
+            DeepEvalMetricAdapter(llm_cfg),
+        ]
 
-        _, kwargs = LLMService.build_completion_kwargs(
-            provider=provider,
-            model_name=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            api_key=api_key,
-            base_url=base_url,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        for adapter in adapters:
+            if adapter.supports(metric_key):
+                try:
+                    res = await adapter.score(eval_input)
+                    return res.score, res.reason
+                except Exception as exc:
+                    tb = traceback.format_exc()
+                    logger.warning(
+                        f"{adapter.framework_name} adapter failed for metric '{metric_key}', "
+                        f"falling back to LiteLLM judge: {exc}\n{tb}"
+                    )
+                    break
 
-        resp = await litellm.acompletion(**kwargs)
-        content = (resp.choices[0].message.content or "").strip() if resp and resp.choices else ""
-
-        return cls._parse_score_json(content)
-
-    @staticmethod
-    def _parse_score_json(text: str) -> tuple[float, str]:
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.MULTILINE)
-        try:
-            data = json.loads(cleaned)
-            score = float(data.get("score", 0.0))
-            reason = str(data.get("reason", "")).strip() or "Scored by LLM judge."
-            return score, reason
-        except Exception:
-            match = re.search(r"\b(0(?:\.\d+)?|1(?:\.0+)?)\b", cleaned)
-            if match:
-                return float(match.group(1)), cleaned[:200]
-            return 0.0, f"Could not parse judge output: {cleaned[:160]}"
+        fallback_res = await judge_fallback.score(eval_input)
+        return fallback_res.score, fallback_res.reason
 
     async def _build_run_summary(
         self,
