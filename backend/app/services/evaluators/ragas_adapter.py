@@ -1,5 +1,6 @@
 import asyncio
 import math
+import os
 import threading
 from typing import Any
 
@@ -20,6 +21,10 @@ RAGAS_METRIC_KEYS = frozenset(
         "context_recall",
         "answer_correctness",
     }
+)
+
+DEFAULT_HF_EMBEDDING_MODEL = os.getenv(
+    "RAGAS_HF_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5"
 )
 
 
@@ -67,6 +72,29 @@ nest_asyncio.apply = _safe_nest_asyncio_apply
 if _ORIG_NEST_ASYNCIO_PATCH_LOOP is not None:
     nest_asyncio._patch_loop = _safe_nest_asyncio_patch_loop
 
+_CACHED_HF_EMBEDDINGS: Any = None
+_CACHED_HF_MODEL_NAME: str | None = None
+_HF_EMBEDDINGS_LOCK = threading.Lock()
+
+
+def _get_or_create_hf_embeddings(model_name: str) -> Any:
+    global _CACHED_HF_EMBEDDINGS, _CACHED_HF_MODEL_NAME
+    with _HF_EMBEDDINGS_LOCK:
+        if _CACHED_HF_EMBEDDINGS is not None and _CACHED_HF_MODEL_NAME == model_name:
+            return _CACHED_HF_EMBEDDINGS
+
+        try:
+            from langchain_huggingface import HuggingFaceEmbeddings
+        except ImportError:
+            from langchain_community.embeddings import HuggingFaceEmbeddings
+
+        from ragas.embeddings import LangchainEmbeddingsWrapper
+
+        hf_emb = HuggingFaceEmbeddings(model_name=model_name)
+        _CACHED_HF_EMBEDDINGS = LangchainEmbeddingsWrapper(hf_emb)
+        _CACHED_HF_MODEL_NAME = model_name
+        return _CACHED_HF_EMBEDDINGS
+
 
 class RagasMetricAdapter(MetricEvaluator):
     """Adapter that runs RAGAS metrics using LLMService / LiteLLM as the judge."""
@@ -81,6 +109,8 @@ class RagasMetricAdapter(MetricEvaluator):
 
     def _build_ragas_llm(self) -> Any:
         cfg = resolve_llm_config_params(self.llm_cfg)
+        effective_max_tokens = max(int(cfg["max_tokens"] or 512), 2048)
+
         resolved_model, base_kwargs = LLMService.build_completion_kwargs(
             provider=cfg["provider"],
             model_name=cfg["model_name"],
@@ -88,7 +118,7 @@ class RagasMetricAdapter(MetricEvaluator):
             api_key=cfg["api_key"],
             base_url=cfg["base_url"],
             temperature=cfg["temperature"],
-            max_tokens=cfg["max_tokens"],
+            max_tokens=effective_max_tokens,
         )
 
         try:
@@ -107,7 +137,28 @@ class RagasMetricAdapter(MetricEvaluator):
                 provider="openai",
                 client=sync_client,
                 temperature=cfg["temperature"],
+                max_tokens=effective_max_tokens,
             )
+        except TypeError:
+            try:
+                from openai import OpenAI
+                from ragas.llms import llm_factory
+
+                client_kwargs = {}
+                if base_kwargs.get("api_key"):
+                    client_kwargs["api_key"] = base_kwargs["api_key"]
+                if base_kwargs.get("api_base"):
+                    client_kwargs["base_url"] = base_kwargs["api_base"]
+
+                sync_client = OpenAI(**client_kwargs)
+                return llm_factory(
+                    resolved_model,
+                    provider="openai",
+                    client=sync_client,
+                    temperature=cfg["temperature"],
+                )
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -118,7 +169,7 @@ class RagasMetricAdapter(MetricEvaluator):
             lc_kwargs: dict[str, Any] = {
                 "model": resolved_model,
                 "temperature": cfg["temperature"],
-                "max_tokens": cfg["max_tokens"],
+                "max_tokens": effective_max_tokens,
             }
             if base_kwargs.get("api_key"):
                 lc_kwargs["api_key"] = base_kwargs["api_key"]
@@ -142,7 +193,7 @@ class RagasMetricAdapter(MetricEvaluator):
                     api_key=cfg["api_key"],
                     base_url=cfg["base_url"],
                     temperature=cfg["temperature"],
-                    max_tokens=cfg["max_tokens"],
+                    max_tokens=effective_max_tokens,
                 )
                 resp = litellm.completion(**call_kwargs)
                 content = (
@@ -158,6 +209,12 @@ class RagasMetricAdapter(MetricEvaluator):
                 return await asyncio.to_thread(self.generate_text, prompt, *args, **kwargs)
 
         return _LiteLLMRagasLLM()
+
+    def _build_ragas_embeddings(self) -> Any:
+        try:
+            return _get_or_create_hf_embeddings(DEFAULT_HF_EMBEDDING_MODEL)
+        except Exception:
+            return None
 
     def _run_ragas_sync(self, payload: EvaluationInput) -> tuple[float, str]:
         from datasets import Dataset as HFDataset
@@ -191,6 +248,7 @@ class RagasMetricAdapter(MetricEvaluator):
 
         hf_dataset = HFDataset.from_list([row])
         ragas_llm = self._build_ragas_llm()
+        ragas_embeddings = self._build_ragas_embeddings()
 
         eval_kwargs: dict[str, Any] = {
             "dataset": hf_dataset,
@@ -200,6 +258,8 @@ class RagasMetricAdapter(MetricEvaluator):
             "raise_exceptions": True,
             "show_progress": False,
         }
+        if ragas_embeddings is not None:
+            eval_kwargs["embeddings"] = ragas_embeddings
 
         result = evaluate(**eval_kwargs)
         df = result.to_pandas()
